@@ -17,7 +17,9 @@ use crate::config::{
 use crate::image::image_file::ImageFile;
 use crate::io::dispatch_file::{build_remote_io_runtime, RuntimeDispatchFile};
 use crate::io::virtual_file::VirtualFile;
-use anyhow::{bail, Context, Result};
+use crate::{backend::local::LocalFile, compression::sgzip, config::LayerConfig};
+use anyhow::{bail, ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -568,6 +570,140 @@ impl ImageService {
             .await
     }
 
+    /// Read a remote SGZIP index directly into memory (bounded by
+    /// `sgzip::MAX_INDEX_SIZE`), without persisting it to disk or populating
+    /// the remote block cache.
+    pub(crate) async fn read_sgzip_index_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let source = self.open_source_blob(url).await?;
+        sgzip::read_index(source.as_ref()).await
+    }
+
+    /// Open a declared SGZIP lower from `image.json` (local file or S3/OSS URL).
+    /// Resolves data and index inputs, reads the small index directly into
+    /// memory, and wraps the decoded view in the optional on-demand decoded
+    /// block cache.
+    pub(crate) async fn open_sgzip_lower(
+        &self,
+        layer: &LayerConfig,
+        index: &str,
+    ) -> Result<Arc<dyn VirtualFile>> {
+        let (data, index_bytes, identity): (Arc<dyn VirtualFile>, Vec<u8>, String) =
+            if layer.url.is_empty() {
+                let data_path = Path::new(&layer.file);
+                let index_path = if Path::new(index).is_absolute() {
+                    PathBuf::from(index)
+                } else {
+                    data_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(index)
+                };
+                // SGZIP reads unaligned compressed ranges, even in libaio mode.
+                let sidecar = LocalFile::open_ro(&index_path).with_context(|| {
+                    format!("open local SGZIP index '{}'", index_path.display())
+                })?;
+                let index_bytes = sgzip::read_index(&sidecar).await?;
+                let identity = tokio::fs::canonicalize(data_path)
+                    .await
+                    .context("resolve SGZIP data path")?;
+                let identity = identity
+                    .to_str()
+                    .context("non-UTF-8 SGZIP path")?
+                    .to_owned();
+                (
+                    Arc::new(LocalFile::open_ro(data_path)?),
+                    index_bytes,
+                    identity,
+                )
+            } else {
+                let source_size = (layer.size != 0).then_some(layer.size);
+                let data = self
+                    .open_url_lower(
+                        &layer.url,
+                        source_size,
+                        !self.inner.global_config.gzip_cache_config.enable,
+                    )
+                    .await?;
+                let index_bytes = self
+                    .read_sgzip_index_bytes(index)
+                    .await
+                    .context("read remote SGZIP index")?;
+                (data, index_bytes, layer.url.clone())
+            };
+        self.open_sgzip_with_index_bytes(data, &index_bytes, &identity)
+            .await
+    }
+
+    /// Direct lower URLs are not content digests. Key by the entire URL so
+    /// different parents named `disk.vhdx` never share a cache entry.
+    pub(crate) async fn open_url_lower(
+        &self,
+        url: &str,
+        source_size: Option<u64>,
+        cache_object: bool,
+    ) -> Result<Arc<dyn VirtualFile>> {
+        let source = self.open_source_blob_with_size(url, source_size).await?;
+        // When decoded segments are cached, don't also cache compressed bytes.
+        if cache_object {
+            if let Some(cache) = self.remote_runtime().await?.file_cache.as_ref() {
+                let key = format!("lower-url-v1:{:x}", Sha256::digest(url.as_bytes()));
+                return Ok(Self::open_cached_blob(cache, &key, source, source_size).await?);
+            }
+        }
+        Ok(crate::download_gate::FgObservedFile::new(source))
+    }
+
+    /// Open an SGZIP file in uncompressed byte coordinates. When caching is
+    /// enabled, `immutable_source_id` must identify these exact compressed
+    /// bytes (for example, a content digest or a fully qualified object version).
+    /// A mutable path or URL alone is not a valid identity. The input files
+    /// must remain immutable while the returned read-only file is in use.
+    pub async fn open_sgzip_file(
+        &self,
+        compressed: Arc<dyn VirtualFile>,
+        sidecar: Arc<dyn VirtualFile>,
+        immutable_source_id: &str,
+    ) -> Result<Arc<dyn VirtualFile>> {
+        let cfg = &self.inner.global_config.gzip_cache_config;
+        if !cfg.enable {
+            return sgzip::open_sgzip_adaptor(compressed, sidecar).await;
+        }
+        let json = sgzip::read_index(sidecar.as_ref()).await?;
+        self.open_sgzip_with_index_bytes(compressed, &json, immutable_source_id)
+            .await
+    }
+
+    async fn open_sgzip_with_index_bytes(
+        &self,
+        compressed: Arc<dyn VirtualFile>,
+        index_bytes: &[u8],
+        immutable_source_id: &str,
+    ) -> Result<Arc<dyn VirtualFile>> {
+        let (file, index_digest) = sgzip::open_with_index_bytes(compressed, index_bytes).await?;
+        let cache = if self.inner.global_config.gzip_cache_config.enable {
+            self.remote_runtime().await?.file_cache.clone()
+        } else {
+            None
+        };
+        let Some(cache) = cache else {
+            return Ok(Arc::new(file));
+        };
+        ensure!(
+            !immutable_source_id.trim().is_empty(),
+            "SGZIP cache requires an immutable source identity"
+        );
+        let size = file.size().await?;
+        let key = format!(
+            "sgzip-v1:{:x}:{index_digest:x}",
+            Sha256::digest(immutable_source_id.as_bytes())
+        );
+        let file = Arc::new(file);
+        let cached = cache
+            .open_file_with_source_size(key, file.clone(), size)
+            .await?;
+        Ok(sgzip::cache_view(cached, file, cache.block_size()))
+    }
+
     pub async fn open_remote_blob(&self, url: &str) -> Result<Arc<dyn VirtualFile>> {
         self.open_remote_blob_with_size(url, None).await
     }
@@ -1079,6 +1215,46 @@ mod tests {
             .expect("local-only image should open without remote runtime");
 
         assert_eq!(image.size().await.expect("image size"), 8192);
+    }
+
+    #[tokio::test]
+    async fn sgzip_remote_lowers_isolate_same_basename() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let cases = [("a", 0xaa), ("b", 0xbb)];
+        let object = |body| {
+            any(handle_oss_object).with_state(OssObjectState {
+                blob: Arc::new(body),
+            })
+        };
+        let mut app = Router::new();
+        for (name, byte) in cases {
+            let (data, index) = sgzip::tests::encode(&[byte; 4096]);
+            let path = format!("/images/{name}/disk");
+            app = app
+                .route(&format!("{path}.gz"), object(data))
+                .route(&format!("{path}.json"), object(serde_json::to_vec(&index)?));
+        }
+        let (endpoint, server) = spawn_server(app).await;
+        for enabled in [false, true] {
+            let cfg: GlobalConfig = serde_json::from_value(serde_json::json!({
+                "cacheConfig": {"cacheDir": tmp.path().join(enabled.to_string())},
+                "gzipCacheConfig": {"enable": enabled},
+                "ossConfig": {"enable":true, "accessKeyId":"test", "secretAccessKey":"test",
+                    "defaultRegion":"us-east-1", "defaultEndpoint":endpoint}
+            }))?;
+            let service = ImageService::new(cfg).await?;
+            for (name, byte) in cases {
+                let layer = LayerConfig {
+                    url: format!("s3://images/{name}/disk.gz"),
+                    ..Default::default()
+                };
+                let index = format!("s3://images/{name}/disk.json");
+                let file = service.open_sgzip_lower(&layer, &index).await?;
+                assert_eq!(file.read_at(0, 4096).await?.as_ref(), &[byte; 4096]);
+            }
+        }
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]

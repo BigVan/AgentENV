@@ -867,26 +867,23 @@ impl FileCacheBackend {
             }
 
             let mut block = vec![0u8; block_size_usize];
-            // Try loading existing cached block.
-            if let Some(existing) = entry.read_block(block_id)? {
-                let n = existing.len().min(block.len());
-                block[..n].copy_from_slice(&existing[..n]);
-            } else if let Some(source) = source {
-                if block_start < source_size {
-                    let want = source_size
-                        .saturating_sub(block_start)
-                        .min(block_size)
-                        .min(block_size_usize as u64) as usize;
-                    if want > 0 {
-                        let existed = crate::download_gate::observe_fg_read(
-                            source.as_ref(),
-                            |b| b.len() as u64,
-                            reader.read_bytes(source.as_ref(), block_start, want),
-                        )
-                        .await?;
-                        let n = existed.len().min(block.len());
-                        block[..n].copy_from_slice(&existed[..n]);
-                    }
+            // A full overwrite (including a short EOF block) needs no source read.
+            let whole = in_write_start == block_start
+                && in_write_end == block_start.saturating_add(block_size).min(new_size);
+            if !whole {
+                if let Some(existing) = entry.read_block(block_id)? {
+                    let n = existing.len().min(block.len());
+                    block[..n].copy_from_slice(&existing[..n]);
+                } else if let Some(source) = source.filter(|_| block_start < source_size) {
+                    let want = (source_size - block_start).min(block_size) as usize;
+                    let existed = crate::download_gate::observe_fg_read(
+                        source.as_ref(),
+                        |b| b.len() as u64,
+                        reader.read_bytes(source.as_ref(), block_start, want),
+                    )
+                    .await?;
+                    let n = existed.len().min(block.len());
+                    block[..n].copy_from_slice(&existed[..n]);
                 }
             }
 
@@ -1396,7 +1393,7 @@ impl CachedFile {
         Ok(size)
     }
 
-    // NOTE: only used during test
+    /// Populate cached blocks from source bytes supplied by the caller.
     pub async fn refill_from_slice(&self, offset: u64, data: &[u8]) -> Result<usize> {
         let size = self.source_size.load(Ordering::Relaxed);
         let source = self.current_source();

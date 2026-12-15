@@ -339,6 +339,11 @@ struct DiskPressureSnapshot {
 }
 
 impl FileCacheBackend {
+    #[cfg(feature = "full")]
+    pub(crate) fn block_size(&self) -> u64 {
+        self.options.block_size
+    }
+
     pub async fn with_options(options: FileCacheBackendOptions) -> Result<Self> {
         Self::with_options_and_trans_func(options, None).await
     }

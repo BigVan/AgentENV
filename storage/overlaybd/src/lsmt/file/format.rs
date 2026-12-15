@@ -3,13 +3,13 @@
 //! Every source format is translated per layer into an in-memory
 //! `ReadOnlyIndex` whose `moffset` addresses the original file or a decoding view. Layers of any
 //! format therefore merge and read the same way, and a stack may mix formats.
-//! Adding a format (e.g. VHDX) means adding an adapter module and a variant here.
+//! Adding a format means adding an adapter module and a variant here.
 use super::helper::*;
 use super::readonly::LSMTReadOnlyFile;
 use super::types::*;
 use crate::io::virtual_file::VirtualFile;
 use crate::lsmt::index::ReadOnlyIndex;
-use crate::lsmt::{qcow2, LoadedReadOnlyLayer};
+use crate::lsmt::{qcow2, vhdx, LoadedReadOnlyLayer};
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::stream::{self, StreamExt};
 use std::sync::Arc;
@@ -20,12 +20,14 @@ use uuid::Uuid;
 pub(super) enum ProbedLayer {
     Lsmt(NativeLayerMetadata),
     Qcow2,
+    Vhdx(vhdx::Metadata),
 }
 
 impl ProbedLayer {
     fn uuid(&self) -> Uuid {
         match self {
             Self::Lsmt(m) => m.uuid,
+            Self::Vhdx(m) => m.uuid,
             Self::Qcow2 => Uuid::nil(),
         }
     }
@@ -36,6 +38,13 @@ impl ProbedLayer {
         let bytes = &bytes[..read];
         if bytes.starts_with(qcow2::SIGNATURE) {
             return Ok(Self::Qcow2);
+        }
+        if bytes.starts_with(vhdx::SIGNATURE) {
+            return Ok(Self::Vhdx(
+                vhdx::probe(file.as_ref())
+                    .await
+                    .context("invalid VHDX layer")?,
+            ));
         }
         let header = parse_native_header(bytes)?;
         let file_size = file.size().await?;
@@ -57,6 +66,12 @@ impl ProbedLayer {
                     has_backing: false,
                 })
             }
+            Self::Vhdx(m) => Ok(LoadedReadOnlyLayer {
+                index: m.load(file.as_ref()).await.context("invalid VHDX BAT")?,
+                virtual_size: m.geometry.size,
+                decoded_file: None,
+                has_backing: m.geometry.parent.is_some(),
+            }),
             Self::Qcow2 => qcow2::load(file).await.context("invalid QCOW2 layer"),
         }
     }
@@ -84,6 +99,7 @@ pub(crate) async fn load_native_layer_metadata(
 ) -> Result<NativeLayerMetadata> {
     match ProbedLayer::probe(file).await? {
         ProbedLayer::Lsmt(m) => Ok(m),
+        ProbedLayer::Vhdx(_) => bail!("expected a native LSMT layer, found VHDX"),
         ProbedLayer::Qcow2 => bail!("expected a native LSMT layer, found QCOW2"),
     }
 }
@@ -106,7 +122,7 @@ fn all_native_metadata(probed: &[ProbedLayer]) -> Option<Vec<NativeLayerMetadata
         .iter()
         .map(|p| match p {
             ProbedLayer::Lsmt(m) => Some(m.clone()),
-            ProbedLayer::Qcow2 => None,
+            ProbedLayer::Qcow2 | ProbedLayer::Vhdx(_) => None,
         })
         .collect()
 }
@@ -173,21 +189,43 @@ pub(super) async fn open_stack(
 }
 
 /// Pure native stacks keep their historical unchecked behavior. In partial
-/// stacks the bottom layer may be a delta. In mixed stacks, verify UUID links only between adjacent native layers.
+/// QCOW2 stacks the bottom layer may be a delta. VHDX chains require a base.
 fn validate_stack(probed: &[ProbedLayer], layers: &[LoadedReadOnlyLayer]) -> Result<()> {
-    if !probed.iter().any(|p| matches!(p, ProbedLayer::Qcow2)) {
+    if probed.iter().all(|p| matches!(p, ProbedLayer::Lsmt(_))) {
         return Ok(());
     }
     for (i, layer) in layers.iter().enumerate() {
         match &probed[i] {
             ProbedLayer::Lsmt(m) => {
-                if let (Some(parent), Some(ProbedLayer::Lsmt(below))) =
-                    (m.parent_uuid, probed[..i].last())
-                {
-                    let actual = below.uuid;
+                if let (Some(parent), Some(below)) = (m.parent_uuid, probed[..i].last()) {
+                    if matches!(below, ProbedLayer::Qcow2) {
+                        continue;
+                    }
+                    let actual = below.uuid();
                     ensure!(
                         actual == parent,
                         "parent uuid mismatch at layer {i}: got {actual}, expected {parent}"
+                    );
+                }
+            }
+            ProbedLayer::Vhdx(m) => {
+                let Some(parent) = m.geometry.parent else {
+                    ensure!(i == 0, "VHDX base disk must be the bottom layer");
+                    continue;
+                };
+                let below = probed[..i].last().context("VHDX chain missing its base")?;
+                ensure!(
+                    !matches!(below, ProbedLayer::Qcow2) && below.uuid() == parent,
+                    "VHDX parent linkage mismatch at layer {i}"
+                );
+                ensure!(
+                    layers[i - 1].virtual_size == layer.virtual_size,
+                    "VHDX parent virtual size mismatch at layer {i}"
+                );
+                if let ProbedLayer::Vhdx(b) = below {
+                    ensure!(
+                        m.geometry.sector == b.geometry.sector,
+                        "VHDX logical sector size mismatch at layer {i}"
                     );
                 }
             }

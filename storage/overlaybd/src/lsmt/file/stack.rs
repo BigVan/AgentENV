@@ -48,7 +48,7 @@ fn validate_open_files_ro_inputs(files: &[Arc<dyn VirtualFile>]) -> Result<()> {
 }
 
 /// Open a read-only stack, oldest to newest, optionally omitting ancestors. Layers may mix
-/// formats (native sealed LSMT, QCOW2); see `format::open_stack` for checks.
+/// formats (native sealed LSMT, QCOW2, VHDX); see `format::open_stack` for checks.
 /// The caller supplies each QCOW2 parent by position, not by backing filename.
 pub async fn open_files_ro(files: &[Arc<dyn VirtualFile>]) -> Result<LSMTReadOnlyFile> {
     validate_open_files_ro_inputs(files)?;

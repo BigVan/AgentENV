@@ -11,6 +11,10 @@ const DEFAULT_LOG_ROTATE_NUM: i32 = 3;
 pub struct LayerConfig {
     pub gzip_index: String,
     pub file: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compression: Option<LowerCompression>,
     pub target_file: String,
     pub dir: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -44,6 +48,20 @@ pub enum OverlaybdCompactOutput {
 impl OverlaybdCompactOutput {
     /// Maximum persistent compression threads during a snapshot.
     pub const MAX_COMPRESSION_WORKERS: usize = 64;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "algorithm", rename_all = "lowercase")]
+pub enum LowerCompression {
+    Sgzip { index: String },
+}
+
+fn is_object_url(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        matches!(url.scheme(), "s3" | "oss")
+            && url.host_str().is_some_and(|host| !host.is_empty())
+            && !url.path().trim_start_matches('/').is_empty()
+    })
 }
 
 impl LayerConfig {
@@ -734,7 +752,42 @@ pub fn validate_image_config(cfg: &ImageConfig) -> Result<()> {
         "image config has no lowers and no writable upper"
     );
 
-    for layer in &cfg.lowers {
+    for (i, layer) in cfg.lowers.iter().enumerate() {
+        if !layer.url.is_empty() || layer.compression.is_some() {
+            ensure!(
+                layer.file.is_empty() != layer.url.is_empty()
+                    && layer.dir.is_empty()
+                    && layer.digest.is_empty()
+                    && layer.repo_blob_url.is_empty(),
+                "lower {i}: specify exactly one data source (file or url)"
+            );
+            ensure!(
+                layer.target_file.is_empty()
+                    && layer.target_digest.is_empty()
+                    && layer.gzip_index.is_empty(),
+                "lower {i}: direct URL and compressed layers do not support warp fields"
+            );
+            ensure!(
+                layer.url.is_empty() || is_object_url(&layer.url),
+                "lower {i}: url must be a full S3 or OSS object URL"
+            );
+            if let Some(LowerCompression::Sgzip { index }) = &layer.compression {
+                if layer.url.is_empty() {
+                    ensure!(
+                        !index.trim().is_empty()
+                            && !index.contains("://")
+                            && !layer.file.contains("://"),
+                        "lower {i}: local SGZIP data and index must be file paths"
+                    );
+                } else {
+                    ensure!(
+                        is_object_url(index),
+                        "lower {i}: SGZIP index must be a full S3 or OSS object URL"
+                    );
+                }
+            }
+            continue;
+        }
         ensure!(
             !layer.file.is_empty() || !layer.digest.is_empty() || !layer.dir.is_empty(),
             "each lower must provide at least one of file/dir/digest"
@@ -757,6 +810,40 @@ pub fn validate_image_config(cfg: &ImageConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sgzip_lower_config() {
+        use serde_json::json;
+        let validated = |lower| -> Result<LayerConfig> {
+            let cfg: ImageConfig = serde_json::from_value(json!({"lowers": [lower]}))?;
+            validate_image_config(&cfg)?;
+            Ok(cfg.lowers.into_iter().next().unwrap())
+        };
+        let compression = json!({"algorithm": "sgzip", "index": "oss://indexes/layer.json"});
+        let layer =
+            validated(json!({"url": "s3://images/layer", "compression": compression})).unwrap();
+        assert_eq!(
+            serde_json::to_value(layer).unwrap()["compression"],
+            compression
+        );
+        let legacy = serde_json::to_value(
+            validated(json!({"digest":"sha256:abc", "repoBlobUrl":"https://registry/blobs"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(legacy.get("url").is_none() && legacy.get("compression").is_none());
+        for bad in [
+            json!({"url":"s3://images/layer","compression":{"algorithm":"sgzip","index":"relative.json"}}),
+            json!({"url":"s3://images/","compression":compression}),
+            json!({"file":"data","url":"s3://images/layer"}),
+            json!({"file":"data","compression":{"algorithm":"sgzip"}}),
+            json!({"file":"data","compression":{"algorithm":"sgzip","index":""}}),
+            json!({"file":"data","compression":{"algorithm":"gzip","index":"idx"}}),
+            json!({"file":"data","compression":compression}),
+        ] {
+            assert!(validated(bad.clone()).is_err(), "accepted {bad}");
+        }
+    }
 
     #[test]
     fn test_download_config_legacy_json_defaults_concurrency() {
@@ -1270,6 +1357,8 @@ mod tests {
             lowers: vec![LayerConfig {
                 gzip_index: "../gzip/base.index".to_string(),
                 file: "../rootfs/base.commit".to_string(),
+                url: String::new(),
+                compression: None,
                 target_file: "./target.commit".to_string(),
                 dir: "./download/layer-1".to_string(),
                 repo_blob_url: String::new(),

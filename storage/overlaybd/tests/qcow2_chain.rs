@@ -1,4 +1,4 @@
-//! Opt-in QEMU oracle test for read-only and COW QCOW2 chains through ImageService.
+//! Opt-in QEMU oracle test for read-only and COW QCOW2 chains and VHDX disks through ImageService.
 #![cfg(feature = "full")]
 
 use anyhow::{ensure, Context, Result};
@@ -36,11 +36,11 @@ fn writes(dir: &Path, disk: &str, commands: &[&str]) -> Result<()> {
     run(dir, "qemu-io", &args)
 }
 
-fn reference(dir: &Path, disk: &str) -> Result<Vec<u8>> {
+fn reference(dir: &Path, format: &str, disk: &str) -> Result<Vec<u8>> {
     run(
         dir,
         "qemu-img",
-        &["convert", "-f", "qcow2", "-O", "raw", disk, "expected.raw"],
+        &["convert", "-f", format, "-O", "raw", disk, "expected.raw"],
     )?;
     Ok(fs::read(dir.join("expected.raw"))?)
 }
@@ -59,11 +59,6 @@ async fn check_disk(file: &dyn VirtualFile, expected: &[u8], stage: &str) -> Res
 async fn qcow2_chain_matches_qemu_and_supports_cow() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
-    let mut config = GlobalConfig::default();
-    config.cache_config.cache_dir = dir.join("cache").display().to_string();
-    let svc = ImageService::new(config).await?;
-    let cfg_path = dir.join("image.json");
-
     create(dir, &["-o", "compat=0.10", "base", "2M"])?;
     writes(
         dir,
@@ -80,14 +75,57 @@ async fn qcow2_chain_matches_qemu_and_supports_cow() -> Result<()> {
     run(dir, "qemu-img", &["snapshot", "-c", "before", "top"])?;
     // Only the active L1 sees this write after the internal snapshot.
     writes(dir, "top", &["write -P 0x55 1024k 4k"])?;
-    let mut expected = reference(dir, "top")?;
+    check_lifecycle(
+        dir,
+        &["base", "mid", "top"],
+        reference(dir, "qcow2", "top")?,
+    )
+    .await
+}
 
-    let layers = ["base", "mid", "top"];
+#[tokio::test]
+#[ignore = "requires qemu-img and qemu-io"]
+async fn vhdx_matches_qemu_and_supports_cow() -> Result<()> {
+    for kind in ["dynamic", "fixed"] {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let options = format!("subformat={kind},block_size=8388608");
+        run(
+            dir,
+            "qemu-img",
+            &["create", "-f", "vhdx", "-o", &options, "disk", "17M"],
+        )?;
+        // Cross the LSMT segment limit, leave a hole, then touch the short final block.
+        run(
+            dir,
+            "qemu-io",
+            &[
+                "-f",
+                "vhdx",
+                "-c",
+                "write -P 0x11 0 8M",
+                "-c",
+                "write -P 0x22 17404k 4k",
+                "disk",
+            ],
+        )?;
+        check_lifecycle(dir, &["disk"], reference(dir, "vhdx", "disk")?).await?;
+    }
+    Ok(())
+}
+
+async fn check_lifecycle(dir: &Path, layers: &[&str], mut expected: Vec<u8>) -> Result<()> {
+    let mut config = GlobalConfig::default();
+    config.cache_config.cache_dir = dir.join("cache").display().to_string();
+    let svc = ImageService::new(config).await?;
+    let cfg_path = dir.join("image.json");
+
     let originals: Vec<_> = layers
         .iter()
         .map(|p| fs::read(dir.join(p)))
         .collect::<std::io::Result<_>>()?;
-    let mut cfg = json!({ "lowers": layers.map(|p| json!({ "file": p })) });
+    let mut cfg =
+        json!({ "lowers": layers.iter().map(|p| json!({ "file": p })).collect::<Vec<_>>() });
     fs::write(&cfg_path, cfg.to_string())?;
 
     let ro = svc.create_image_file(&cfg_path).await?;
@@ -98,7 +136,7 @@ async fn qcow2_chain_matches_qemu_and_supports_cow() -> Result<()> {
         .await?;
     assert_eq!(is_lsmt(dest.clone()).await, 1);
     let compacted = open_file_ro(dest).await?;
-    check_disk(&compacted, &expected, "compacted QCOW2 chain").await?;
+    check_disk(&compacted, &expected, "compacted lowers").await?;
     drop(ro);
 
     let data = dir.join("upper.data");
@@ -128,10 +166,10 @@ async fn qcow2_chain_matches_qemu_and_supports_cow() -> Result<()> {
     check_disk(&reopened, &expected, "reopened restack").await?;
     ensure!(
         !dir.join("cache/premerged-index").exists(),
-        "native index cache used for qcow2"
+        "native index cache used for a foreign format"
     );
 
-    // Compact all QCOW2 and sealed LSMT lowers, then seal the live upper separately.
+    // Compact all lowers, then seal the live upper separately.
     reopened.write_at(0, &[0x77; 4096]).await?;
     let (result, config) = reopened
         .create_snapshot_and_restack(&dir.join("second.commit"), Some(0), false)
@@ -178,7 +216,7 @@ async fn extended_l2_partial_compaction_matches_qemu() -> Result<()> {
             "write -P 0x77 16776704 1024",
         ],
     )?;
-    let expected = reference(dir, "delta")?;
+    let expected = reference(dir, "qcow2", "delta")?;
     let base: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_ro(dir.join("base"))?);
     let delta: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_ro(dir.join("delta"))?);
     let view = open_files_ro(&[base.clone(), delta.clone()]).await?;

@@ -2,7 +2,8 @@ use crate::backend::local::LocalFile;
 use crate::backend::switch::new_switch_file;
 use crate::backend::tar::new_tar_file_adaptor;
 use crate::config::{
-    DownloadConfig, ImageConfig, LayerConfig, OverlaybdCompactOutput, UpperConfig, UpperMode,
+    DownloadConfig, ImageConfig, LayerConfig, LowerCompression, OverlaybdCompactOutput,
+    UpperConfig, UpperMode,
 };
 use crate::image::helper::prepare_runtime_upper;
 use crate::image::image_service::CacheDownloadRequest;
@@ -683,8 +684,23 @@ impl ImageFile {
         layer: LayerConfig,
         index: usize,
     ) -> Result<OpenedLowerLayer> {
-        let local_path = Self::open_localfile_path(&layer).await?;
-        let mut opened = if let Some(local_path) = local_path {
+        let mut opened = if let Some(LowerCompression::Sgzip { index }) = &layer.compression {
+            OpenedLowerLayer {
+                file: image_service.open_sgzip_lower(&layer, index).await?,
+                download: None,
+            }
+        } else if !layer.url.is_empty() {
+            let source_size = (layer.size != 0).then_some(layer.size);
+            let remote_file = image_service
+                .open_url_lower(&layer.url, source_size, true)
+                .await?;
+            let tar_file = new_tar_file_adaptor(remote_file).await?;
+            let switch_file = new_switch_file(tar_file, false, Some(&layer.url)).await?;
+            OpenedLowerLayer {
+                file: switch_file,
+                download: None,
+            }
+        } else if let Some(local_path) = Self::open_localfile_path(&layer).await? {
             match Self::open_ro_file(&local_path, image_service).await {
                 Ok(file) => OpenedLowerLayer {
                     file,

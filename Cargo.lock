@@ -5294,6 +5294,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "url",
  "uuid",
  "zerocopy",
  "zstd 0.13.3",

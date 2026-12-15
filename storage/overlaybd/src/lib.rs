@@ -48,6 +48,9 @@ pub mod vfile_io {
 pub mod virtual_file {
     pub use crate::io::virtual_file::*;
 }
+pub mod sgzip {
+    pub use crate::compression::sgzip::open_sgzip_adaptor;
+}
 pub mod zfile {
     pub use crate::compression::zfile::*;
 }

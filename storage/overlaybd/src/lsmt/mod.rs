@@ -7,6 +7,7 @@ pub mod format;
 pub mod index;
 #[path = "qcow2/qcow2.rs"]
 mod qcow2;
+mod vhdx;
 
 struct LoadedReadOnlyLayer {
     index: ReadOnlyIndex,
